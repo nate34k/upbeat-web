@@ -183,7 +183,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <section class="card">
                         <div class="card-head"><h2><Icon name="terminal" />" tidal-dl-ng"</h2></div>
                         {text("Download folder", "Used as the working directory; set it in tidal-dl-ng with the button on the tidal page", |s| s.tidal_download_dir.clone(), |s, v| s.tidal_download_dir = v, false)}
-                        {text("pip package spec", "tidal-dl-ng is no longer on PyPI — use a git URL, wheel path or mirror", |s| s.tidal_pip_spec.clone(), |s, v| s.tidal_pip_spec = v, false)}
+                        {text("pip package spec", "pip spec for tidal-dl-ng (needs Python 3.12) — git URL, wheel path or mirror", |s| s.tidal_pip_spec.clone(), |s, v| s.tidal_pip_spec = v, false)}
                         <button class="btn" on:click=install><Icon name="download" />"Install / update"</button>
                     </section>
 

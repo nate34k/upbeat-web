@@ -83,11 +83,14 @@ impl Default for Settings {
             spectrogram_zoom_start: "1:00".into(),
             spectrogram_zoom_duration: "0:02".into(),
             tidal_download_dir: "/music/inbox".into(),
-            tidal_pip_spec: "tidal-dl-ng".into(),
+            tidal_pip_spec: DEFAULT_TIDAL_PIP_SPEC.into(),
             theme: "dark".into(),
         }
     }
 }
+
+/// Maintained fork; upstream tidal-dl-ng was removed from PyPI and GitHub.
+pub const DEFAULT_TIDAL_PIP_SPEC: &str = "git+https://github.com/r3ferrei/tidal-dl-ng-1.git";
 
 pub const DEFAULT_FOLDER_TEMPLATE: &str =
     "{artist} - {album} ({year}) {{Web}} [{version} - {sample_rate}kHz]";

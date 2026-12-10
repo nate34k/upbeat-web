@@ -53,6 +53,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            TIDAL_DL_NG_SPEC=${{ vars.TIDAL_DL_NG_SPEC }}
+            TIDAL_DL_NG_SPEC=${{ vars.TIDAL_DL_NG_SPEC || 'git+https://github.com/r3ferrei/tidal-dl-ng-1.git' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

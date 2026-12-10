@@ -48,12 +48,18 @@ docker compose up -d
 
 ### tidal-dl-ng
 
-tidal-dl-ng is no longer published on PyPI, so the image cannot simply `pip install` it. You can:
+Upstream tidal-dl-ng was removed from PyPI and GitHub, so upbeat-web uses the maintained fork
+[r3ferrei/tidal-dl-ng-1](https://github.com/r3ferrei/tidal-dl-ng-1) (needs Python 3.12, which the
+Ubuntu 24.04 image provides). It is baked into the Docker image by default.
 
-* bake it in at build time: `docker build --build-arg TIDAL_DL_NG_SPEC="git+https://…/tidal-dl-ng.git" .`
-  (the GitHub workflow passes the repository variable `TIDAL_DL_NG_SPEC`), or
-* install it at runtime: **Settings → tidal-dl-ng → pip package spec → Install / update**.
-  It goes into a persistent virtualenv in `/data/venv`.
+* use another source at build time: `docker build --build-arg TIDAL_DL_NG_SPEC="git+https://…" .`
+  (the GitHub workflow reads the repository variable `TIDAL_DL_NG_SPEC`, falling back to the fork), or
+  pass `TIDAL_DL_NG_SPEC=""` to leave it out;
+* install or update at runtime: **Settings → tidal-dl-ng → pip package spec → Install / update**.
+  It goes into a persistent virtualenv in `/data/venv` and takes precedence over the bundled copy.
+
+The fork's `cli.py` imports `config` without its package prefix; both the image build and the
+runtime installer patch that line automatically.
 
 Then open **tidal-dl-ng**, click **Login**, follow the device-login link, and use
 **Set download folder → inbox** once.

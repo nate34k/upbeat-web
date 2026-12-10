@@ -207,9 +207,11 @@ impl Tidal {
         let venv = self.venv();
         self.jobs.spawn(JobKind::TidalInstall, format!("pip install {spec}"), None, move |ctx: JobCtx| async move {
             if !venv.join("bin").join("pip").exists() {
-                ctx.progress(0.1, "Creating virtualenv");
+                // tidal-dl-ng needs Python 3.12 exactly; prefer it when installed.
+                let python = if which("python3.12") { "python3.12" } else { "python3" };
+                ctx.progress(0.1, format!("Creating virtualenv ({python})"));
                 let (ok, _, err) =
-                    ctx.run(tokio::process::Command::new("python3").arg("-m").arg("venv").arg(&venv), false).await?;
+                    ctx.run(tokio::process::Command::new(python).arg("-m").arg("venv").arg(&venv), false).await?;
                 if !ok {
                     bail!("python3 -m venv failed: {err}");
                 }
@@ -225,11 +227,54 @@ impl Tidal {
                 )
                 .await?;
             if !ok {
-                bail!("pip install failed — check the package spec (tidal-dl-ng is no longer on PyPI; use a git URL or wheel path)");
+                bail!("pip install failed — check the package spec (tidal-dl-ng needs Python 3.12; use a git URL or wheel path)");
+            }
+            let patched = patch_imports(&venv);
+            if patched > 0 {
+                ctx.info(format!("Patched bare `config` imports in {patched} file(s)"));
             }
             Ok(())
         })
     }
+}
+
+fn which(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Some tidal-dl-ng forks ship `from config import …` in cli.py/gui.py, which only
+/// works from a source checkout. Rewrite those to the package-qualified import.
+/// Returns the number of files changed.
+pub fn patch_imports(venv: &std::path::Path) -> usize {
+    let mut changed = 0;
+    let Ok(libs) = std::fs::read_dir(venv.join("lib")) else { return 0 };
+    for lib in libs.flatten() {
+        let pkg = lib.path().join("site-packages").join("tidal_dl_ng");
+        let Ok(files) = std::fs::read_dir(&pkg) else { continue };
+        for f in files.flatten() {
+            let path = f.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("py") {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(&path) else { continue };
+            if !src.lines().any(|l| l.starts_with("from config import ")) {
+                continue;
+            }
+            let fixed: Vec<String> = src
+                .split_inclusive('\n')
+                .map(|l| match l.strip_prefix("from config import ") {
+                    Some(rest) => format!("from tidal_dl_ng.config import {rest}"),
+                    None => l.to_string(),
+                })
+                .collect();
+            if std::fs::write(&path, fixed.concat()).is_ok() {
+                changed += 1;
+            }
+        }
+    }
+    changed
 }
 
 fn log_lines(ctx: &JobCtx, line: &mut String, text: &str) {

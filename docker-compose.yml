@@ -13,7 +13,7 @@ services:
       - UPBEAT_INBOX_DIR=/music/inbox
       - UPBEAT_OUTPUT_DIR=/music/output
       # - UPBEAT_WATCH_DIR=/watch
-      # - UPBEAT_TIDAL_PIP_SPEC=git+https://<your-mirror>/tidal-dl-ng.git
+      # - UPBEAT_TIDAL_PIP_SPEC=git+https://github.com/r3ferrei/tidal-dl-ng-1.git
     volumes:
       - ./data:/data                # database, settings, spectrogram cache, torrents, tidal-dl-ng login
       - /path/to/inbox:/music/inbox # releases to process (also the tidal-dl-ng download folder)
