@@ -46,8 +46,10 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          # Optional GHCR_TOKEN secret (classic PAT with write:packages) wins over
+          # GITHUB_TOKEN; use it if the package isn't linked to this repository.
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Image metadata
         id: meta
