@@ -1,0 +1,21 @@
+services:
+  upbeat:
+    image: ghcr.io/nate34k/upbeat-web:latest
+    # build: .            # or build locally
+    container_name: upbeat-web
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    # user: "1000:1000"   # optional: run as your own user (volumes must be writable by it)
+    environment:
+      - TZ=UTC
+      # Only used on first start; afterwards everything is configured in Settings.
+      - UPBEAT_INBOX_DIR=/music/inbox
+      - UPBEAT_OUTPUT_DIR=/music/output
+      # - UPBEAT_WATCH_DIR=/watch
+      # - UPBEAT_TIDAL_PIP_SPEC=git+https://<your-mirror>/tidal-dl-ng.git
+    volumes:
+      - ./data:/data                # database, settings, spectrogram cache, torrents, tidal-dl-ng login
+      - /path/to/inbox:/music/inbox # releases to process (also the tidal-dl-ng download folder)
+      - /path/to/output:/music/output
+      # - /path/to/torrent/watch:/watch
