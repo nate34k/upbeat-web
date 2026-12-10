@@ -1,5 +1,11 @@
 name: Docker image
 
+# Builds the image on every push/merge to main and publishes it to GHCR as
+#   ghcr.io/<owner>/<repo>:latest   (main)
+#   ghcr.io/<owner>/<repo>:sha-<short>
+#   ghcr.io/<owner>/<repo>:<version> (v* tags)
+# Pull requests into main get a build-only check (nothing is pushed).
+
 on:
   push:
     branches: [main]
@@ -12,15 +18,26 @@ permissions:
   contents: read
   packages: write
 
+# A newer push to the same ref supersedes an in-flight build.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: ghcr.io
+  # GHCR image names must be lowercase.
   IMAGE_NAME: ${{ github.repository }}
+  TIDAL_DEFAULT: git+https://github.com/r3ferrei/tidal-dl-ng-1.git
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
+      - name: Lowercase image name
+        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -38,21 +55,48 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,format=short
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=pr
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            TIDAL_DL_NG_SPEC=${{ vars.TIDAL_DL_NG_SPEC || 'git+https://github.com/r3ferrei/tidal-dl-ng-1.git' }}
+            TIDAL_DL_NG_SPEC=${{ vars.TIDAL_DL_NG_SPEC || env.TIDAL_DEFAULT }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
+          [ "${{ github.event_name }}" = "pull_request" ] && IMAGE="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
+          docker run -d --name upbeat -p 8080:8080 "$IMAGE"
+          for i in $(seq 30); do curl -sf http://127.0.0.1:8080/api/stats && break; sleep 1; done
+          curl -sf http://127.0.0.1:8080/api/status | tee /dev/stderr | grep -q '"tidal-dl-ng"'
+          docker exec upbeat sh -c 'for t in sox flac ffmpeg; do command -v $t || exit 1; done'
+          docker exec upbeat sh -c 'if command -v tidal-dl-ng; then HOME=/tmp tidal-dl-ng --help >/dev/null; else echo "tidal-dl-ng not bundled"; fi'
+
+      - name: Container logs
+        if: failure()
+        run: docker logs upbeat || true
+
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### Published"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo "digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
