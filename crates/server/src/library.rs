@@ -20,18 +20,168 @@ use crate::tags::{self, first_value, is_audio, is_flac};
 pub const ILLEGAL_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 pub const MAX_PATH_LEN: usize = 180;
 
-pub fn release_id(folder_name: &str) -> String {
-    URL_SAFE_NO_PAD.encode(folder_name.as_bytes())
+/// Extensions that mark a folder as holding music. Only FLAC and MP3 are
+/// processed; the rest are recognised so the release still shows up with a
+/// clear "unsupported format" error instead of silently disappearing.
+pub const MUSIC_EXTS: [&str; 10] = ["flac", "mp3", "m4a", "aac", "alac", "wav", "aif", "aiff", "ogg", "opus"];
+/// How deep to look below the inbox for release folders (e.g. tidal-dl-ng's `Albums/<release>`).
+const DISCOVER_DEPTH: usize = 4;
+/// How deep to look inside a release (disc folders, scans, …).
+const RELEASE_DEPTH: usize = 4;
+
+/// A release is identified by its path relative to the inbox (`/`-separated),
+/// so nested releases such as `Albums/Artist - Album` are addressable.
+pub fn release_id(rel_path: &str) -> String {
+    URL_SAFE_NO_PAD.encode(rel_path.as_bytes())
 }
 
 pub fn folder_from_id(id: &str) -> Result<String> {
     let bytes = URL_SAFE_NO_PAD.decode(id).map_err(|_| anyhow!("invalid release id"))?;
     let name = String::from_utf8(bytes).map_err(|_| anyhow!("invalid release id"))?;
-    safe_name(&name)?;
+    safe_rel_path(&name)?;
     Ok(name)
 }
 
-/// Reject anything that could escape the directory it is joined onto.
+/// `/`-separated path of `path` relative to `base`.
+pub fn rel_path(base: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/")
+}
+
+/// Accept a relative path (`a/b/c.flac`) that cannot escape the directory it is joined onto.
+pub fn safe_rel_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        bail!("invalid path {path:?}");
+    }
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("invalid path {path:?}");
+        }
+    }
+    Ok(())
+}
+
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Folders that never hold release content (our own scratch dirs, hidden dirs).
+fn skip_dir(name: &str) -> bool {
+    is_hidden(name) || name.ends_with("-spectrograms")
+}
+
+pub fn is_music_like(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).map(|e| MUSIC_EXTS.contains(&e.to_lowercase().as_str())).unwrap_or(false)
+}
+
+/// `CD1`, `CD 2`, `Disc 1`, `Disk02`, `Vol. 3`, `Part 1`…
+pub fn is_disc_dir(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    for prefix in ["cd", "disc", "disk", "volume", "vol", "part"] {
+        if let Some(rest) = n.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches(|c: char| c == '.' || c == ' ' || c == '_' || c == '-');
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter(|e| !skip_dir(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn has_music_direct(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                !is_hidden(&e.file_name().to_string_lossy()) && p.is_file() && is_music_like(&p)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// A folder is a release if it holds music itself, or through disc folders.
+fn is_release_dir(dir: &Path) -> bool {
+    has_music_direct(dir)
+        || subdirs(dir).iter().any(|s| is_disc_dir(&s.file_name().unwrap_or_default().to_string_lossy()) && has_music_direct(s))
+}
+
+fn discover_in(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if is_release_dir(dir) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= DISCOVER_DEPTH {
+        return;
+    }
+    for sub in subdirs(dir) {
+        discover_in(&sub, depth + 1, out);
+    }
+}
+
+/// Every release folder in the inbox, at any depth. Container folders such as
+/// tidal-dl-ng's `Albums/` are looked through; a top-level folder that contains
+/// no release at all is still listed so the user can see (and clean up) it.
+pub fn discover(inbox: &Path) -> Result<Vec<PathBuf>> {
+    if !inbox.is_dir() {
+        bail!("cannot read inbox {}", inbox.display());
+    }
+    let mut out = Vec::new();
+    for top in subdirs(inbox) {
+        let before = out.len();
+        discover_in(&top, 0, &mut out);
+        if out.len() == before {
+            out.push(top);
+        }
+    }
+    Ok(out)
+}
+
+/// One file or folder inside a release.
+pub struct Entry {
+    pub rel: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub len: u64,
+    pub mtime_ms: i64,
+}
+
+/// Everything inside a release folder (recursively, hidden files skipped), sorted by path.
+pub fn release_entries(dir: &Path) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    let walker = walkdir::WalkDir::new(dir)
+        .min_depth(1)
+        .max_depth(RELEASE_DEPTH)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            if e.file_type().is_dir() { !skip_dir(&n) } else { !is_hidden(&n) }
+        });
+    for e in walker {
+        let e = e?;
+        let m = e.metadata()?;
+        let mtime_ms = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+        out.push(Entry { rel: rel_path(dir, e.path()), path: e.path().to_path_buf(), is_dir: m.is_dir(), len: m.len(), mtime_ms });
+    }
+    Ok(out)
+}
+
+/// Reject anything that is not a single path component.
 pub fn safe_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
         bail!("invalid name {name:?}");
@@ -108,63 +258,55 @@ pub struct Library {
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
 }
 
+/// Change-detection key for a release: every file and folder below it (not just
+/// the top level), with size and mtime.
 fn signature(dir: &Path) -> Result<(String, i64)> {
     let mut parts = Vec::new();
-    let mut newest = 0i64;
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        let m = e.metadata()?;
-        let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-        newest = newest.max(mt);
-        parts.push(format!("{}:{}:{}", e.file_name().to_string_lossy(), m.len(), mt));
+    let mut newest = std::fs::metadata(dir)?
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    for e in release_entries(dir)? {
+        newest = newest.max(e.mtime_ms);
+        parts.push(format!("{}:{}:{}", e.rel, if e.is_dir { 0 } else { e.len }, e.mtime_ms));
     }
-    parts.sort();
     Ok((parts.join("|"), newest / 1000))
 }
 
-pub fn list_folders(inbox: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(inbox).map_err(|e| anyhow!("cannot read inbox {}: {e}", inbox.display()))? {
-        let e = e?;
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() && !name.starts_with('.') && !name.ends_with("-spectrograms") {
-            out.push(p);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 impl Library {
-    pub fn invalidate(&self, folder: &str) {
-        self.cache.lock().unwrap().remove(folder);
+    /// Drop cached analyses for a release (keyed by its inbox-relative path).
+    pub fn invalidate(&self, rel: &str) {
+        let prefix = format!("{rel}\u{0}");
+        self.cache.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
     }
 
     /// Analyse (or fetch from cache) a release folder. Blocking: call from spawn_blocking.
-    pub fn analyse(&self, dir: &Path, template: &str) -> Result<ReleaseDetail> {
-        let folder = dir.file_name().ok_or_else(|| anyhow!("bad folder"))?.to_string_lossy().to_string();
+    /// `rel` is the release's path relative to the inbox (its identity).
+    pub fn analyse(&self, dir: &Path, rel: &str, template: &str) -> Result<ReleaseDetail> {
         let (sig, _) = signature(dir)?;
-        let key = format!("{folder}\u{0}{template}");
+        let key = format!("{rel}\u{0}{template}");
         if let Some(c) = self.cache.lock().unwrap().get(&key) {
             if c.signature == sig {
                 return Ok(c.detail.clone());
             }
         }
-        let detail = analyse_release(dir, template)?;
+        let detail = analyse_release(dir, rel, template)?;
         self.cache.lock().unwrap().insert(key, CacheEntry { signature: sig, detail: detail.clone() });
         Ok(detail)
     }
 
     pub fn scan(&self, inbox: &Path, template: &str) -> Result<Vec<ReleaseSummary>> {
         let mut out = Vec::new();
-        for dir in list_folders(inbox)? {
-            match self.analyse(&dir, template) {
+        for dir in discover(inbox)? {
+            let rel = rel_path(inbox, &dir);
+            match self.analyse(&dir, &rel, template) {
                 Ok(d) => out.push(d.summary),
                 Err(e) => {
                     let folder = dir.file_name().unwrap().to_string_lossy().to_string();
                     out.push(ReleaseSummary {
-                        id: release_id(&folder),
+                        id: release_id(&rel),
                         path: dir.display().to_string(),
                         folder_name: folder.clone(),
                         artist: String::new(),
@@ -210,14 +352,9 @@ pub fn cover_path(dir: &Path) -> Option<PathBuf> {
     cover_files(dir).first().map(|c| dir.join(c))
 }
 
+/// FLAC/MP3 files anywhere in the release (disc folders included), sorted by path.
 pub fn audio_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && is_audio(p))
-        .collect();
-    v.sort();
-    Ok(v)
+    Ok(release_entries(dir)?.into_iter().filter(|e| !e.is_dir && is_audio(&e.path)).map(|e| e.path).collect())
 }
 
 fn majority<T: Clone + Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> Option<T> {
@@ -236,7 +373,7 @@ fn album_value(tracks: &[TrackInfo], key: &str) -> Option<String> {
     majority(tracks.iter().filter_map(|t| first_value(&t.tags, key)))
 }
 
-pub fn analyse_release(dir: &Path, template: &str) -> Result<ReleaseDetail> {
+pub fn analyse_release(dir: &Path, rel: &str, template: &str) -> Result<ReleaseDetail> {
     let folder = dir.file_name().ok_or_else(|| anyhow!("bad folder"))?.to_string_lossy().to_string();
     let (_, modified) = signature(dir)?;
     let mut issues: Vec<Issue> = Vec::new();
@@ -247,42 +384,66 @@ pub fn analyse_release(dir: &Path, template: &str) -> Result<ReleaseDetail> {
     let mut files = Vec::new();
     let mut tracks = Vec::new();
     let mut unexpected = Vec::new();
+    let mut unsupported = Vec::new();
     let mut size_total = 0u64;
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
-        let meta = e.metadata()?;
-        size_total += meta.len();
-        let kind = if p.is_dir() {
-            "folder"
-        } else if is_audio(&p) {
+    // File names are paths relative to the release folder (`CD1/01 Track.flac`).
+    for e in release_entries(dir)? {
+        let name = e.rel.clone();
+        if e.is_dir {
+            files.push(FileEntry { name, size_bytes: 0, kind: "folder".into() });
+            continue;
+        }
+        size_total += e.len;
+        let kind = if is_audio(&e.path) {
             "audio"
         } else if covers.contains(&name) {
             "cover"
+        } else if is_music_like(&e.path) {
+            "unsupported"
         } else {
             "other"
         };
-        if kind == "audio" {
-            match tags::read_track(&p) {
-                Ok(t) => tracks.push(t),
+        match kind {
+            "audio" => match tags::read_track(&e.path) {
+                Ok(mut t) => {
+                    t.file_name = name.clone();
+                    tracks.push(t)
+                }
                 Err(err) => push(Level::Error, format!("Unreadable audio file {name}: {err:#}")),
-            }
-        } else if kind != "cover" {
-            unexpected.push(name.clone());
+            },
+            "unsupported" => unsupported.push(name.clone()),
+            "other" => unexpected.push(name.clone()),
+            _ => {}
         }
-        if folder.len() + 1 + name.len() > MAX_PATH_LEN {
+        if folder.chars().count() + 1 + name.chars().count() > MAX_PATH_LEN {
             push(Level::Warning, format!("Path longer than {MAX_PATH_LEN} characters: {name}"));
         }
-        files.push(FileEntry { name, size_bytes: meta.len(), kind: kind.into() });
+        files.push(FileEntry { name, size_bytes: e.len, kind: kind.into() });
+    }
+    if !unsupported.is_empty() {
+        let mut exts: Vec<String> = unsupported
+            .iter()
+            .filter_map(|n| Path::new(n).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())))
+            .collect();
+        exts.sort();
+        exts.dedup();
+        push(
+            Level::Error,
+            format!(
+                "{} file(s) in an unsupported format ({}) — uploads need FLAC. For tidal-dl-ng, set quality_audio to HI_RES_LOSSLESS or LOSSLESS and download again",
+                unsupported.len(),
+                exts.join(", ")
+            ),
+        );
     }
     tracks.sort_by(|a, b| (a.disc.unwrap_or(1), a.track.unwrap_or(0), &a.file_name).cmp(&(b.disc.unwrap_or(1), b.track.unwrap_or(0), &b.file_name)));
 
     let flac_count = files.iter().filter(|f| f.kind == "audio" && is_flac(Path::new(&f.name))).count();
     if flac_count == 0 {
         if tracks.is_empty() {
-            push(Level::Error, "No audio files found in the release folder".into());
+            if unsupported.is_empty() {
+                push(Level::Error, "No audio files found in the release folder".into());
+            }
         } else {
             push(Level::Warning, "MP3-only folder (a transcode) — uploads start from a FLAC release".into());
         }
@@ -296,7 +457,8 @@ pub fn analyse_release(dir: &Path, template: &str) -> Result<ReleaseDetail> {
         push(Level::Warning, format!("Unexpected files: {}", unexpected.join(", ")));
     }
     for t in &tracks {
-        if t.file_name.chars().count() > 60 {
+        let base = Path::new(&t.file_name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if base.chars().count() > 60 {
             push(Level::Info, format!("File name longer than 60 characters (will be shortened on rename): {}", t.file_name));
         }
     }
@@ -333,23 +495,27 @@ pub fn analyse_release(dir: &Path, template: &str) -> Result<ReleaseDetail> {
     };
     let (mapped, unmapped) = genre::map_genres(&raw_genres);
 
-    if album_artist.is_empty() {
+    // Tag checks only make sense once there are readable tracks; otherwise the
+    // missing-audio / unsupported-format error above says what is wrong.
+    let has_tracks = !tracks.is_empty();
+    if has_tracks && album_artist.is_empty() {
         push(Level::Error, "Missing ALBUMARTIST / ARTIST tag".into());
     }
-    if album.is_empty() {
+    if has_tracks && album.is_empty() {
         push(Level::Error, "Missing ALBUM tag".into());
     }
-    if year.is_none() {
+    if has_tracks && year.is_none() {
         push(Level::Error, "Missing or invalid DATE tag".into());
     }
-    if raw_genres.is_empty() {
+    if !has_tracks {
+    } else if raw_genres.is_empty() {
         push(Level::Error, "No GENRE tags found — OPS and RED require at least one tag".into());
     } else if mapped.is_empty() {
         push(Level::Warning, format!("None of the genres map to a known tracker tag: {}", unmapped.join(", ")));
     } else if !unmapped.is_empty() {
         push(Level::Info, format!("Unmapped genres (ignored): {}", unmapped.join(", ")));
     }
-    if mbid.is_none() {
+    if has_tracks && mbid.is_none() {
         push(Level::Info, "No MusicBrainz album ID tag (description will have no MusicBrainz link)".into());
     }
 
@@ -396,15 +562,22 @@ pub fn analyse_release(dir: &Path, template: &str) -> Result<ReleaseDetail> {
     let duration: f64 = tracks.iter().map(|t| t.duration_secs).sum();
 
     let summary = ReleaseSummary {
-        id: release_id(&folder),
+        id: release_id(rel),
         path: dir.display().to_string(),
+        // untagged folders still need a readable title in the library
+        album: if info.album.is_empty() { folder.clone() } else { info.album.clone() },
         folder_name: folder,
         artist: info.artists.join(", "),
-        album: info.album.clone(),
         year,
-        format_label: if flac_count > 0 { version.label().into() } else { "MP3".into() },
-        bit_depth,
-        sample_rate,
+        format_label: if tracks.is_empty() {
+            "No audio".into()
+        } else if flac_count > 0 {
+            version.label().into()
+        } else {
+            "MP3".into()
+        },
+        bit_depth: if tracks.is_empty() { 0 } else { bit_depth },
+        sample_rate: if tracks.is_empty() { 0 } else { sample_rate },
         track_count: tracks.len(),
         duration_secs: duration,
         size_bytes: size_total,
@@ -508,10 +681,10 @@ pub fn generate_description(info: &ReleaseInfo, tracks: &[TrackInfo]) -> String 
 pub fn rename_release(dir: &Path, new_name: &str) -> Result<PathBuf> {
     safe_name(new_name)?;
     // Shorten long file names, keeping the extension (upbeat's 60 char rule).
-    for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
+    for e in release_entries(dir)? {
+        let p = e.path;
         let name = p.file_name().unwrap().to_string_lossy().to_string();
-        if name.chars().count() > 60 && p.is_file() {
+        if name.chars().count() > 60 && !e.is_dir {
             let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
             let stem: String = p.file_stem().unwrap().to_string_lossy().chars().take(60 - ext.len()).collect();
             let target = p.with_file_name(format!("{}{}", stem.trim_end(), ext));
@@ -577,6 +750,58 @@ mod tests {
         let f = "Artist - Album (2020) {Web} [FLAC 24bit - 96kHz]";
         assert_eq!(folder_from_id(&release_id(f)).unwrap(), f);
         assert!(folder_from_id(&release_id("../etc")).is_err());
+        let nested = "Albums/Artist - Album";
+        assert_eq!(folder_from_id(&release_id(nested)).unwrap(), nested);
+    }
+
+    #[test]
+    fn rel_paths_cannot_escape() {
+        for ok in ["a.flac", "CD1/01.flac", "Albums/X/CD 2/03 - y.flac"] {
+            assert!(safe_rel_path(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a/.", "a\\b", "a\0b"] {
+            assert!(safe_rel_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn disc_folders() {
+        for yes in ["CD1", "cd 2", "Disc 1", "DISK02", "Vol. 3", "Volume 4", "Part_1", "CD1 - Live"] {
+            assert!(is_disc_dir(yes), "{yes}");
+        }
+        for no in ["Scans", "Artwork", "CD", "Discography", "Albums", "Covers 1"] {
+            assert!(!is_disc_dir(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn discovers_nested_releases() {
+        let root = std::env::temp_dir().join(format!("upbeat-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let touch = |p: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        touch("Albums/A - One/01. a.flac");
+        touch("Albums/A - One/cover.jpg");
+        touch("Albums/B - Two/1-01. b.flac");
+        touch("Multi/CD1/01.flac");
+        touch("Multi/CD2/01.flac");
+        touch("Multi/Scans/front.jpg");
+        touch("Flat/01.mp3");
+        touch("Lossy/01.m4a");
+        touch(".hidden/01.flac");
+        touch("Flat-spectrograms/x.png");
+        std::fs::create_dir_all(root.join("Empty")).unwrap();
+        let found: Vec<String> = discover(&root).unwrap().iter().map(|p| rel_path(&root, p)).collect();
+        assert_eq!(found, ["Albums/A - One", "Albums/B - Two", "Empty", "Flat", "Lossy", "Multi"]);
+
+        let entries: Vec<String> = release_entries(&root.join("Multi")).unwrap().into_iter().map(|e| e.rel).collect();
+        assert_eq!(entries, ["CD1", "CD1/01.flac", "CD2", "CD2/01.flac", "Scans", "Scans/front.jpg"]);
+        let audio: Vec<String> = audio_files(&root.join("Multi")).unwrap().iter().map(|p| rel_path(&root, p)).collect();
+        assert_eq!(audio, ["Multi/CD1/01.flac", "Multi/CD2/01.flac"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

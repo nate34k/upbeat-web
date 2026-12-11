@@ -134,6 +134,9 @@ impl Tidal {
         let mut cmd = CommandBuilder::new(&bin);
         cmd.args(&argv);
         std::fs::create_dir_all(self.home())?;
+        if let Err(e) = ensure_config(&self.home(), cwd) {
+            tracing::warn!("could not prepare tidal-dl-ng settings: {e:#}");
+        }
         cmd.env("HOME", self.home());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLUMNS", "140");
@@ -236,6 +239,38 @@ impl Tidal {
             Ok(())
         })
     }
+}
+
+/// Make tidal-dl-ng download into the inbox. Its own default is `~/download`
+/// (inside the data volume), where the library never looks. A path the user
+/// chose themselves is left alone. On first use it also defaults to lossless
+/// quality: the stock `HIGH` setting downloads AAC (.m4a), which can't be uploaded.
+fn ensure_config(home: &Path, download_dir: &Path) -> Result<()> {
+    if download_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let dir = home.join(".config").join("tidal_dl_ng");
+    let file = dir.join("settings.json");
+    let target = download_dir.to_string_lossy().to_string();
+    let mut cfg: serde_json::Map<String, serde_json::Value> = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return Ok(()), // not ours to repair
+        },
+        Err(_) => {
+            let mut m = serde_json::Map::new();
+            m.insert("quality_audio".into(), "HI_RES_LOSSLESS".into());
+            m
+        }
+    };
+    let current = cfg.get("download_base_path").and_then(|v| v.as_str()).unwrap_or("");
+    if !current.is_empty() && current != "~/download" {
+        return Ok(());
+    }
+    cfg.insert("download_base_path".into(), target.into());
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&file, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(())
 }
 
 fn which(bin: &str) -> bool {

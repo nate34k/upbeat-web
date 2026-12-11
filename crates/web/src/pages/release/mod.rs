@@ -100,7 +100,7 @@ pub fn Release() -> impl IntoView {
                                 <div class="release-artist big">{s.artist.clone()}{s.year.map(|y| format!(" · {y}"))}</div>
                                 <div class="chips">
                                     <span class={if s.bit_depth > 16 { "fmt hi" } else { "fmt" }}>{s.format_label.clone()}</span>
-                                    <span class="chip">{format!("{:.1} kHz", s.sample_rate as f64 / 1000.0)}</span>
+                                    {(s.sample_rate > 0).then(|| view! { <span class="chip">{format!("{:.1} kHz", s.sample_rate as f64 / 1000.0)}</span> })}
                                     <span class="chip">{format!("{} tracks", s.track_count)}</span>
                                     <span class="chip">{format_duration(s.duration_secs)}</span>
                                     <span class="chip">{format_bytes(s.size_bytes)}</span>

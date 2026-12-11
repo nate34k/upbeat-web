@@ -18,7 +18,7 @@ use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::audio::{self, SpecKind};
-use crate::library::{self, folder_from_id, release_id, safe_name};
+use crate::library::{self, folder_from_id, release_id, safe_rel_path};
 use crate::pipeline;
 use crate::state::Shared;
 use crate::tags;
@@ -136,7 +136,7 @@ async fn status(State(s): State<Shared>) -> ApiResult<SystemStatus> {
 
 async fn stats(State(s): State<Shared>) -> ApiResult<Stats> {
     let inbox = PathBuf::from(s.settings().inbox_dir);
-    let releases = blocking(move || Ok(library::list_folders(&inbox).map(|v| v.len()).unwrap_or(0))).await?;
+    let releases = blocking(move || Ok(library::discover(&inbox).map(|v| v.len()).unwrap_or(0))).await?;
     let (jobs_total, failed_jobs) = s.db.job_counts()?;
     let (uploads_total, uploads_live) = s.db.upload_counts()?;
     Ok(Json(Stats { releases, active_jobs: s.jobs.active_count(), jobs_total, uploads_total, uploads_live, failed_jobs }))
@@ -162,13 +162,25 @@ async fn put_settings(State(s): State<Shared>, Json(mut new): Json<Settings>) ->
 // Releases
 // ---------------------------------------------------------------------------
 
+/// Resolve a release id to (inbox-relative path, absolute folder).
 fn release_dir(s: &Shared, id: &str) -> Result<(String, PathBuf), AppError> {
-    let folder = folder_from_id(id)?;
-    let dir = PathBuf::from(s.settings().inbox_dir).join(&folder);
+    let rel = folder_from_id(id)?;
+    let dir = PathBuf::from(s.settings().inbox_dir).join(&rel);
     if !dir.is_dir() {
         return Err(not_found("release"));
     }
-    Ok((folder, dir))
+    Ok((rel, dir))
+}
+
+/// Last path component, for job titles.
+fn leaf(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// Resolve a file inside a release, given as a path relative to the release folder.
+fn release_file(dir: &FsPath, rel: &str) -> Result<PathBuf, AppError> {
+    safe_rel_path(rel)?;
+    Ok(dir.join(rel))
 }
 
 async fn list_releases(State(s): State<Shared>) -> ApiResult<Vec<ReleaseSummary>> {
@@ -182,12 +194,12 @@ async fn list_releases(State(s): State<Shared>) -> ApiResult<Vec<ReleaseSummary>
 }
 
 async fn load_detail(s: &Shared, id: &str) -> Result<ReleaseDetail, AppError> {
-    let (_, dir) = release_dir(s, id)?;
+    let (rel, dir) = release_dir(s, id)?;
     let settings = s.settings();
     let lib = s.library.clone();
     let cache = s.spectrogram_cache();
     let mut d = blocking(move || {
-        let mut d = lib.analyse(&dir, &settings.folder_template)?;
+        let mut d = lib.analyse(&dir, &rel, &settings.folder_template)?;
         d.spectrograms = d
             .tracks
             .iter()
@@ -279,10 +291,9 @@ struct SpecQuery {
 
 async fn spectrogram(State(s): State<Shared>, Path((id, kind)): Path<(String, String)>, Query(q): Query<SpecQuery>) -> Result<Response, AppError> {
     let (_, dir) = release_dir(&s, &id)?;
-    safe_name(&q.file)?;
+    let audio_path = release_file(&dir, &q.file)?;
     let kind = SpecKind::parse(&kind).ok_or_else(|| not_found("spectrogram kind"))?;
-    let audio_path = dir.join(&q.file);
-    if !audio_path.is_file() {
+    if !audio_path.is_file() || !tags::is_audio(&audio_path) {
         return Err(not_found("track"));
     }
     let settings = s.settings();
@@ -311,7 +322,7 @@ async fn spectrogram_job(State(s): State<Shared>, Path(id): Path<String>, body: 
     let st = s.settings();
     let cache = s.spectrogram_cache();
     let force = body.map(|b| b.force).unwrap_or(false);
-    Ok(Json(s.jobs.spawn(JobKind::Spectrograms, format!("Spectrograms · {folder}"), Some(id), move |ctx| {
+    Ok(Json(s.jobs.spawn(JobKind::Spectrograms, format!("Spectrograms · {}", leaf(&folder)), Some(id), move |ctx| {
         audio::spectrogram_job(ctx, dir, cache, st.spectrogram_zoom_start, st.spectrogram_zoom_duration, force)
     })?))
 }
@@ -320,7 +331,7 @@ async fn verify_job(State(s): State<Shared>, Path(id): Path<String>) -> ApiResul
     let (folder, dir) = release_dir(&s, &id)?;
     let lib = s.library.clone();
     let f2 = folder.clone();
-    Ok(Json(s.jobs.spawn(JobKind::Verify, format!("Verify · {folder}"), Some(id), move |ctx| async move {
+    Ok(Json(s.jobs.spawn(JobKind::Verify, format!("Verify · {}", leaf(&folder)), Some(id), move |ctx| async move {
         audio::verify_flacs(&ctx, &dir, 0.0, 1.0).await?;
         lib.invalidate(&f2);
         Ok(())
@@ -336,7 +347,7 @@ async fn transcode_job(State(s): State<Shared>, Path(id): Path<String>, Json(b):
     let (folder, _) = release_dir(&s, &id)?;
     let st = s.clone();
     let labels: Vec<_> = b.versions.iter().map(|v| v.label()).collect();
-    Ok(Json(s.jobs.spawn(JobKind::Transcode, format!("Transcode {} · {folder}", labels.join(", ")), Some(id), move |ctx| {
+    Ok(Json(s.jobs.spawn(JobKind::Transcode, format!("Transcode {} · {}", labels.join(", "), leaf(&folder)), Some(id), move |ctx| {
         pipeline::run_transcode(ctx, st, folder, b.versions)
     })?))
 }
@@ -349,25 +360,19 @@ struct TorrentBody {
 async fn torrent_job(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<TorrentBody>) -> ApiResult<Job> {
     let (folder, _) = release_dir(&s, &id)?;
     let st = s.clone();
-    Ok(Json(s.jobs.spawn(JobKind::Torrent, format!("Torrent ({}) · {folder}", b.tracker.label()), Some(id), move |ctx| {
+    Ok(Json(s.jobs.spawn(JobKind::Torrent, format!("Torrent ({}) · {}", b.tracker.label(), leaf(&folder)), Some(id), move |ctx| {
         pipeline::run_torrent(ctx, st, folder, b.tracker)
     })?))
 }
 
 async fn edit_tags(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<TagEditRequest>) -> ApiResult<ReleaseDetail> {
     let (folder, dir) = release_dir(&s, &id)?;
-    for f in &req.files {
-        safe_name(f)?;
-    }
+    let picked: Vec<PathBuf> = req.files.iter().map(|f| release_file(&dir, f)).collect::<Result<_, _>>()?;
     blocking(move || {
-        let targets: Vec<PathBuf> = if req.files.is_empty() {
-            library::audio_files(&dir)?
-        } else {
-            req.files.iter().map(|f| dir.join(f)).collect()
-        };
+        let targets: Vec<PathBuf> = if picked.is_empty() { library::audio_files(&dir)? } else { picked };
         for t in targets {
             if !t.is_file() || !tags::is_audio(&t) {
-                anyhow::bail!("{} is not an audio file in this release", t.display());
+                anyhow::bail!("{} is not an audio file in this release", library::rel_path(&dir, &t));
             }
             tags::write_track(&t, &req.ops)?;
         }
@@ -391,8 +396,20 @@ async fn rename_files(State(s): State<Shared>, Path(id): Path<String>, Json(req)
     let previews: Vec<RenamePreview> = detail
         .tracks
         .iter()
-        .map(|t| RenamePreview { from: t.file_name.clone(), to: library::render_track_name(&req.pattern, t, &detail.info, discs) })
+        .map(|t| {
+            let name = library::render_track_name(&req.pattern, t, &detail.info, discs);
+            // keep the file in its own subfolder (CD1/, CD2/ …)
+            let to = match t.file_name.rsplit_once('/') {
+                Some((parent, _)) => format!("{parent}/{name}"),
+                None => name,
+            };
+            RenamePreview { from: t.file_name.clone(), to }
+        })
         .collect();
+    for p in &previews {
+        safe_rel_path(&p.from)?;
+        safe_rel_path(&p.to)?;
+    }
     let mut targets: Vec<&str> = previews.iter().map(|p| p.to.as_str()).collect();
     targets.sort();
     targets.dedup();
@@ -432,8 +449,10 @@ async fn rename_folder(State(s): State<Shared>, Path(id): Path<String>, Json(req
     let new_dir = blocking(move || library::rename_release(&dir, &name)).await?;
     s.library.invalidate(&folder);
     let _ = s.events.send(Event::ReleasesChanged);
+    // the folder keeps its parent (e.g. tidal-dl-ng's Albums/), only the last component changes
+    let new_rel = library::rel_path(FsPath::new(&s.settings().inbox_dir), &new_dir);
     let new_name = new_dir.file_name().unwrap().to_string_lossy().to_string();
-    Ok(Json(serde_json::json!({ "id": release_id(&new_name), "folder": new_name })))
+    Ok(Json(serde_json::json!({ "id": release_id(&new_rel), "folder": new_name })))
 }
 
 #[derive(Deserialize)]
@@ -443,8 +462,10 @@ struct DeleteFileBody {
 
 async fn delete_file(State(s): State<Shared>, Path(id): Path<String>, Json(b): Json<DeleteFileBody>) -> ApiResult<serde_json::Value> {
     let (folder, dir) = release_dir(&s, &id)?;
-    safe_name(&b.name)?;
-    let p = dir.join(&b.name);
+    let p = release_file(&dir, &b.name)?;
+    if !p.exists() {
+        return Err(not_found("file"));
+    }
     if p.is_dir() {
         tokio::fs::remove_dir_all(&p).await?;
     } else {
@@ -460,7 +481,7 @@ async fn upload(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json
     let st = s.clone();
     let title = format!(
         "{} → {}{}",
-        folder,
+        leaf(&folder),
         req.tracker.label(),
         if req.dry_run { " (dry run)" } else { "" }
     );

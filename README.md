@@ -61,8 +61,18 @@ Ubuntu 24.04 image provides). It is baked into the Docker image by default.
 The fork's `cli.py` imports `config` without its package prefix; both the image build and the
 runtime installer patch that line automatically.
 
-Then open **tidal-dl-ng**, click **Login**, follow the device-login link, and use
-**Set download folder → inbox** once.
+Then open **tidal-dl-ng**, click **Login** and follow the device-login link. The first time a
+command runs, upbeat-web points tidal-dl-ng's `download_base_path` at the inbox and sets
+`quality_audio` to `HI_RES_LOSSLESS` (the stock `HIGH` setting downloads AAC `.m4a`, which
+can't be uploaded). A download path you set yourself is never overwritten.
+
+### Inbox layout
+
+Releases are found at any depth (up to 4 levels), so tidal-dl-ng's
+`Albums/<Artist> - <Album>/` layout works as-is. A folder is a release when it holds
+audio itself or through disc folders (`CD1`, `Disc 2`, `Vol. 3`, …). Everything inside a
+release, including disc folders, is handled by tagging, spectrograms, verify, transcodes
+(which keep the folder layout) and torrents. Renaming a release keeps it in the same parent folder.
 
 ## Automatic builds
 

@@ -111,6 +111,7 @@ fn ReleaseCard(r: ReleaseSummary) -> impl IntoView {
             <div class="release-body">
                 <div class="release-title truncate" title=r.album.clone()>{r.album.clone()}</div>
                 <div class="release-artist truncate">{r.artist.clone()}{r.year.map(|y| format!(" · {y}"))}</div>
+                <div class="release-folder truncate" title=r.path.clone()>{r.folder_name.clone()}</div>
                 <div class="release-meta muted small">
                     <span>{format!("{} tracks", r.track_count)}</span>
                     <span>{format_duration(r.duration_secs)}</span>

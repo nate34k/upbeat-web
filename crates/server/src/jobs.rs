@@ -104,12 +104,15 @@ impl Jobs {
         let this = self.clone();
         tokio::spawn(async move {
             let lock = release_id.as_deref().map(|r| this.release_lock(r));
+            // Take the release lock *before* a concurrency slot: a job queued
+            // behind another job on the same release must not sit on a slot,
+            // or a few queued actions on one release starve every other job.
             let waiting = async {
-                let permit = this.semaphore.clone().acquire_owned().await;
                 let guard = match &lock {
                     Some(l) => Some(l.clone().lock_owned().await),
                     None => None,
                 };
+                let permit = this.semaphore.clone().acquire_owned().await;
                 (permit, guard)
             };
             let (_permit, _guard) = tokio::select! {

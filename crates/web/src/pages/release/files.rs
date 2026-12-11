@@ -76,12 +76,24 @@ pub fn FilesTab() -> impl IntoView {
                     <tbody>
                         {move || rc.with_detail(|d| d.files.iter().map(|f| {
                             let name = f.name.clone();
-                            let deletable = f.kind != "audio";
+                            // a folder holding tracks (CD1/, CD2/) is part of the release, not clutter
+                            let prefix = format!("{}/", f.name);
+                            let holds_audio = f.kind == "folder" && d.files.iter().any(|x| x.kind == "audio" && x.name.starts_with(&prefix));
+                            let deletable = f.kind != "audio" && !holds_audio;
+                            let pill = match f.kind.as_str() {
+                                "audio" => "pill accent",
+                                "cover" => "pill ok",
+                                "unsupported" => "pill bad",
+                                "folder" if holds_audio => "pill",
+                                "other" | "folder" => "pill warn",
+                                _ => "pill",
+                            };
+                            let label = if holds_audio { "disc folder".to_string() } else { f.kind.clone() };
                             view! {
                                 <tr>
                                     <td class="mono small">{f.name.clone()}</td>
-                                    <td><span class=match f.kind.as_str() { "audio" => "pill accent", "cover" => "pill ok", "other" | "folder" => "pill warn", _ => "pill neutral" }>{f.kind.clone()}</span></td>
-                                    <td class="right muted">{format_bytes(f.size_bytes)}</td>
+                                    <td><span class=pill>{label}</span></td>
+                                    <td class="right muted">{(f.kind != "folder").then(|| format_bytes(f.size_bytes))}</td>
                                     <td class="right">
                                         {deletable.then(|| {
                                             let n = name.clone();

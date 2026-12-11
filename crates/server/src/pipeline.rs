@@ -57,8 +57,8 @@ pub async fn run_upload(ctx: JobCtx, state: Shared, folder: String, req: UploadR
     }
 
     let detail = {
-        let (lib, d, tpl) = (state.library.clone(), dir.clone(), settings.folder_template.clone());
-        tokio::task::spawn_blocking(move || lib.analyse(&d, &tpl)).await??
+        let (lib, d, r, tpl) = (state.library.clone(), dir.clone(), folder.clone(), settings.folder_template.clone());
+        tokio::task::spawn_blocking(move || lib.analyse(&d, &r, &tpl)).await??
     };
     for i in &detail.summary.issues {
         match i.level {
@@ -86,18 +86,17 @@ pub async fn run_upload(ctx: JobCtx, state: Shared, folder: String, req: UploadR
         info.album = meta.title.clone();
         info.year = Some(meta.year);
         let name = library::folder_name(&settings.folder_template, &info, src_version, detail.info.sample_rate);
-        if name != folder {
+        if dir.file_name().map(|n| n.to_string_lossy() != name.as_str()).unwrap_or(true) {
             ctx.progress(0.16, "Renaming folder");
             let d = dir.clone();
             let new_dir = tokio::task::spawn_blocking(move || library::rename_release(&d, &name)).await??;
             ctx.info(format!("Renamed folder to {}", new_dir.file_name().unwrap().to_string_lossy()));
             state.library.invalidate(&folder);
             dir = new_dir;
-            ctx.set_release(release_id(&dir.file_name().unwrap().to_string_lossy()));
+            ctx.set_release(release_id(&library::rel_path(&inbox, &dir)));
             ctx.emit(Event::ReleasesChanged);
         }
     }
-    let folder = dir.file_name().unwrap().to_string_lossy().to_string();
 
     // ---- transcodes ----------------------------------------------------------
     let mut versions: Vec<(Version, PathBuf, bool)> = Vec::new();
@@ -233,7 +232,6 @@ pub async fn run_upload(ctx: JobCtx, state: Shared, folder: String, req: UploadR
         }
     }
     ctx.emit(Event::ReleasesChanged);
-    let _ = folder;
     if failures > 0 {
         bail!("{failures} upload(s) failed — see the log");
     }
@@ -283,8 +281,8 @@ pub async fn run_transcode(ctx: JobCtx, state: Shared, folder: String, versions:
     let s = state.settings();
     let dir = PathBuf::from(&s.inbox_dir).join(&folder);
     let detail = {
-        let (lib, d, tpl) = (state.library.clone(), dir.clone(), s.folder_template.clone());
-        tokio::task::spawn_blocking(move || lib.analyse(&d, &tpl)).await??
+        let (lib, d, r, tpl) = (state.library.clone(), dir.clone(), folder.clone(), s.folder_template.clone());
+        tokio::task::spawn_blocking(move || lib.analyse(&d, &r, &tpl)).await??
     };
     let src = library::source_version(detail.info.bit_depth);
     let todo: Vec<Version> = versions.into_iter().filter(|v| *v != src && *v != Version::Flac24).collect();
@@ -311,7 +309,8 @@ pub async fn run_torrent(ctx: JobCtx, state: Shared, folder: String, tracker: Tr
         if passkey.trim().is_empty() {
             bail!("{src} passkey is not configured");
         }
-        let out = state.data_dir.join("torrents").join(format!("{folder}_{src}.torrent"));
+        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| folder.clone());
+        let out = state.data_dir.join("torrents").join(format!("{name}_{src}.torrent"));
         let (d, o, a, sr) = (dir.clone(), out.clone(), tpl.replace("{passkey}", passkey), src.to_string());
         let c2 = ctx.clone();
         tokio::task::spawn_blocking(move || torrent::create(&d, &a, &sr, &o, |p| c2.progress(p, format!("Hashing for {sr}")))).await??;

@@ -414,3 +414,5 @@ a.mini-row:hover { background: rgba(255,255,255,.02); }
   .span-2 { grid-column: auto; }
   .stats-grid { grid-template-columns: 1fr; }
 }
+
+.release-folder { font-family: var(--mono, ui-monospace, monospace); font-size: 11px; color: var(--muted, #8b90a0); opacity: .8; margin-top: 2px; }

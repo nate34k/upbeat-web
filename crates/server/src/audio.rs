@@ -50,7 +50,8 @@ impl SpecKind {
 pub fn spectrogram_path(cache_root: &Path, audio: &Path, kind: SpecKind, zoom_start: &str, zoom_dur: &str) -> PathBuf {
     let meta = std::fs::metadata(audio).ok();
     let mut h = Sha256::new();
-    h.update(audio.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+    // full path: CD1/01.flac and CD2/01.flac must not share a cache entry
+    h.update(audio.to_string_lossy().as_bytes());
     if let Some(m) = &meta {
         h.update(m.len().to_le_bytes());
         if let Ok(t) = m.modified() {
@@ -172,13 +173,15 @@ pub async fn verify_flacs(ctx: &JobCtx, dir: &Path, base: f32, span: f32) -> Res
     let files: Vec<PathBuf> = audio_files(dir)?.into_iter().filter(|p| tags::is_flac(p)).collect();
     let total = files.len().max(1);
     let done = Arc::new(AtomicUsize::new(0));
+    let root = dir.to_path_buf();
     let results: Vec<Result<()>> = stream::iter(files)
         .map(|f| {
             let ctx = ctx.clone();
             let done = done.clone();
+            let root = root.clone();
             async move {
                 ctx.check_cancelled()?;
-                let name = f.file_name().unwrap().to_string_lossy().to_string();
+                let name = library::rel_path(&root, &f);
                 let (ok, _, err) = ctx.run(Command::new("flac").arg("-t").arg("-s").arg(&f), true).await?;
                 if !ok {
                     bail!("{name} failed verification: {}", err.trim());
@@ -256,14 +259,19 @@ pub async fn transcode(
     ctx.info(format!("Transcoding to {} → {}", target.label(), out_dir.file_name().unwrap().to_string_lossy()));
 
     let rate = library::target_rate(src_rate);
-    let mut entries = Vec::new();
-    for e in std::fs::read_dir(src_dir)? {
-        entries.push(e?.path());
+    // Walk the whole release so disc folders (CD1/, CD2/) keep their layout.
+    let entries = {
+        let d = src_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || library::release_entries(&d)).await??
+    };
+    for e in entries.iter().filter(|e| e.is_dir) {
+        tokio::fs::create_dir_all(tmp_dir.join(&e.rel)).await?;
     }
-    let flacs: Vec<PathBuf> = entries.iter().filter(|p| tags::is_flac(p)).cloned().collect();
-    for p in entries.iter().filter(|p| p.is_file() && !tags::is_audio(p)) {
-        tokio::fs::copy(p, tmp_dir.join(p.file_name().unwrap())).await?;
+    let flacs: Vec<PathBuf> = entries.iter().filter(|e| !e.is_dir && tags::is_flac(&e.path)).map(|e| e.path.clone()).collect();
+    for e in entries.iter().filter(|e| !e.is_dir && !library::is_music_like(&e.path)) {
+        tokio::fs::copy(&e.path, tmp_dir.join(&e.rel)).await?;
     }
+    let src_root = src_dir.to_path_buf();
     let total = flacs.len().max(1);
     let done = Arc::new(AtomicUsize::new(0));
     let results: Vec<Result<()>> = stream::iter(flacs)
@@ -271,12 +279,13 @@ pub async fn transcode(
             let ctx = ctx.clone();
             let tmp_dir = tmp_dir.clone();
             let done = done.clone();
+            let src_root = src_root.clone();
             async move {
                 ctx.check_cancelled()?;
-                let name = f.file_name().unwrap().to_string_lossy().to_string();
+                let name = library::rel_path(&src_root, &f);
                 let out = match target {
                     Version::Flac16 => tmp_dir.join(&name),
-                    _ => tmp_dir.join(f.file_stem().unwrap()).with_extension("mp3"),
+                    _ => tmp_dir.join(&name).with_extension("mp3"),
                 };
                 let mut attempt = 0;
                 loop {
