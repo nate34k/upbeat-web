@@ -38,13 +38,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # tidal-dl-ng: upstream was removed from PyPI/GitHub, so the default is a
 # maintained fork. Override with --build-arg TIDAL_DL_NG_SPEC=... or pass an
 # empty value to skip it (it can still be installed later from Settings).
-# The sed fixes a bare `from config import` in the fork's cli.py/gui.py.
+# tidal_patch.py fixes known bugs in the fork (bare `config` import, crash on a
+# failed cover download); the app re-applies it to runtime installs too.
 ARG TIDAL_DL_NG_SPEC="git+https://github.com/r3ferrei/tidal-dl-ng-1.git"
+COPY crates/server/tidal_patch.py /tmp/tidal_patch.py
 RUN if [ -n "$TIDAL_DL_NG_SPEC" ]; then \
         python3 -m venv /opt/tidal && \
         /opt/tidal/bin/pip install --no-cache-dir --disable-pip-version-check "$TIDAL_DL_NG_SPEC" && \
-        sed -i 's/^from config import /from tidal_dl_ng.config import /' \
-            /opt/tidal/lib/python3*/site-packages/tidal_dl_ng/*.py && \
+        /opt/tidal/bin/python -I /tmp/tidal_patch.py && \
         ln -s /opt/tidal/bin/tidal-dl-ng /usr/local/bin/tidal-dl-ng && \
         HOME=/tmp tidal-dl-ng --help > /dev/null ; \
     else echo "tidal-dl-ng not bundled (install it from Settings)"; fi

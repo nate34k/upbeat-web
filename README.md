@@ -58,8 +58,11 @@ Ubuntu 24.04 image provides). It is baked into the Docker image by default.
 * install or update at runtime: **Settings → tidal-dl-ng → pip package spec → Install / update**.
   It goes into a persistent virtualenv in `/data/venv` and takes precedence over the bundled copy.
 
-The fork's `cli.py` imports `config` without its package prefix; both the image build and the
-runtime installer patch that line automatically.
+The fork has a couple of bugs that upbeat-web patches (`crates/server/tidal_patch.py`): a bare
+`config` import that crashes the CLI on start, and a crash when an album cover fails to download
+(a DNS or network hiccup) that discarded the already downloaded track. The patch runs at image
+build, after an in-app install, and before the first tidal-dl-ng command of each app start, so
+existing installs are repaired without reinstalling.
 
 Then open **tidal-dl-ng**, click **Login** and follow the device-login link. The first time a
 command runs, upbeat-web points tidal-dl-ng's `download_base_path` at the inbox, sets

@@ -123,6 +123,9 @@ impl Tidal {
         let bin = self.binary().ok_or_else(|| {
             anyhow!("tidal-dl-ng is not installed — install it from Settings → tidal-dl-ng")
         })?;
+        // Apply our fixes to whichever install is used (bundled or /data/venv),
+        // so existing installs are repaired without a reinstall.
+        patch_once(&bin, &self.data_dir);
         let mut argv = shell_words::split(args).map_err(|e| anyhow!("could not parse command: {e}"))?;
         if matches!(argv.first().map(|s| s.as_str()), Some("tidal-dl-ng") | Some("tdn")) {
             argv.remove(0);
@@ -208,6 +211,7 @@ impl Tidal {
     /// Install or upgrade tidal-dl-ng into a persistent virtualenv under the data dir.
     pub fn install(&self, spec: String) -> Result<common::Job> {
         let venv = self.venv();
+        let data_dir = self.data_dir.clone();
         self.jobs.spawn(JobKind::TidalInstall, format!("pip install {spec}"), None, move |ctx: JobCtx| async move {
             if !venv.join("bin").join("pip").exists() {
                 // tidal-dl-ng needs Python 3.12 exactly; prefer it when installed.
@@ -232,10 +236,16 @@ impl Tidal {
             if !ok {
                 bail!("pip install failed — check the package spec (tidal-dl-ng needs Python 3.12; use a git URL or wheel path)");
             }
-            let patched = patch_imports(&venv);
-            if patched > 0 {
-                ctx.info(format!("Patched bare `config` imports in {patched} file(s)"));
+            let (bin, dd) = (venv.join("bin").join("tidal-dl-ng"), data_dir.clone());
+            match tokio::task::spawn_blocking(move || patch_install(&bin, &dd)).await? {
+                Ok(lines) => {
+                    for l in lines {
+                        ctx.info(l);
+                    }
+                }
+                Err(e) => ctx.warn(format!("could not apply tidal-dl-ng fixes: {e:#}")),
             }
+            PATCHED.lock().unwrap().clear();
             Ok(())
         })
     }
@@ -292,37 +302,46 @@ fn which(bin: &str) -> bool {
     find_on_path(bin).is_some()
 }
 
-/// Some tidal-dl-ng forks ship `from config import …` in cli.py/gui.py, which only
-/// works from a source checkout. Rewrite those to the package-qualified import.
-/// Returns the number of files changed.
-pub fn patch_imports(venv: &std::path::Path) -> usize {
-    let mut changed = 0;
-    let Ok(libs) = std::fs::read_dir(venv.join("lib")) else { return 0 };
-    for lib in libs.flatten() {
-        let pkg = lib.path().join("site-packages").join("tidal_dl_ng");
-        let Ok(files) = std::fs::read_dir(&pkg) else { continue };
-        for f in files.flatten() {
-            let path = f.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("py") {
-                continue;
-            }
-            let Ok(src) = std::fs::read_to_string(&path) else { continue };
-            if !src.lines().any(|l| l.starts_with("from config import ")) {
-                continue;
-            }
-            let fixed: Vec<String> = src
-                .split_inclusive('\n')
-                .map(|l| match l.strip_prefix("from config import ") {
-                    Some(rest) => format!("from tidal_dl_ng.config import {rest}"),
-                    None => l.to_string(),
-                })
-                .collect();
-            if std::fs::write(&path, fixed.concat()).is_ok() {
-                changed += 1;
-            }
-        }
+/// Python script that fixes known bugs in the installed tidal-dl-ng fork (idempotent).
+const PATCH_SCRIPT: &str = include_str!("../tidal_patch.py");
+
+/// Venvs already patched by this process (the script is idempotent; this just
+/// avoids re-running it before every command).
+static PATCHED: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Run the patch script with the python of the venv that holds `tidal_bin`.
+/// Returns the script's output lines.
+pub fn patch_install(tidal_bin: &Path, data_dir: &Path) -> Result<Vec<String>> {
+    let real = std::fs::canonicalize(tidal_bin).unwrap_or_else(|_| tidal_bin.to_path_buf());
+    let bin_dir = real.parent().ok_or_else(|| anyhow!("no parent for {}", real.display()))?;
+    let python = ["python", "python3"].iter().map(|n| bin_dir.join(n)).find(|p| p.exists()).ok_or_else(|| {
+        anyhow!("no python next to {} (not a virtualenv install?)", real.display())
+    })?;
+    let script = data_dir.join("tidal_patch.py");
+    std::fs::write(&script, PATCH_SCRIPT)?;
+    let out = std::process::Command::new(&python).arg("-I").arg(&script).output()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        bail!("patch script failed: {}", text.trim());
     }
-    changed
+    Ok(text.lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+/// Patch once per process for the venv a command is about to use.
+fn patch_once(tidal_bin: &Path, data_dir: &Path) {
+    let key = std::fs::canonicalize(tidal_bin).unwrap_or_else(|_| tidal_bin.to_path_buf());
+    if PATCHED.lock().unwrap().contains(&key) {
+        return;
+    }
+    match patch_install(tidal_bin, data_dir) {
+        Ok(lines) => {
+            for l in lines {
+                tracing::info!("{l}");
+            }
+            PATCHED.lock().unwrap().insert(key);
+        }
+        Err(e) => tracing::warn!("could not patch tidal-dl-ng: {e:#}"),
+    }
 }
 
 fn log_lines(ctx: &JobCtx, line: &mut String, text: &str) {
