@@ -241,17 +241,17 @@ impl Tidal {
     }
 }
 
-/// Make tidal-dl-ng download into the inbox. Its own default is `~/download`
-/// (inside the data volume), where the library never looks. A path the user
-/// chose themselves is left alone. On first use it also defaults to lossless
-/// quality: the stock `HIGH` setting downloads AAC (.m4a), which can't be uploaded.
+/// Prepare tidal-dl-ng's settings so downloads are usable without manual setup.
+/// Each fix only touches a value that is unset or still tidal-dl-ng's default:
+/// * `download_base_path`: its default `~/download` lives inside the data volume,
+///   where the library never looks; point it at the inbox.
+/// * `path_binary_ffmpeg`: tidal-dl-ng does not search PATH. With this empty it
+///   silently disables FLAC extraction, so lossless downloads stay as FLAC-in-MP4
+///   `.m4a` files. Fill in the ffmpeg found on PATH.
+/// * `quality_audio` (new config only): the stock `HIGH` setting is lossy AAC.
 fn ensure_config(home: &Path, download_dir: &Path) -> Result<()> {
-    if download_dir.as_os_str().is_empty() {
-        return Ok(());
-    }
     let dir = home.join(".config").join("tidal_dl_ng");
     let file = dir.join("settings.json");
-    let target = download_dir.to_string_lossy().to_string();
     let mut cfg: serde_json::Map<String, serde_json::Value> = match std::fs::read_to_string(&file) {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -263,20 +263,33 @@ fn ensure_config(home: &Path, download_dir: &Path) -> Result<()> {
             m
         }
     };
-    let current = cfg.get("download_base_path").and_then(|v| v.as_str()).unwrap_or("");
-    if !current.is_empty() && current != "~/download" {
-        return Ok(());
+    let before = cfg.clone();
+    let get = |cfg: &serde_json::Map<String, serde_json::Value>, k: &str| cfg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let base = get(&cfg, "download_base_path");
+    if !download_dir.as_os_str().is_empty() && (base.is_empty() || base == "~/download") {
+        cfg.insert("download_base_path".into(), download_dir.to_string_lossy().to_string().into());
     }
-    cfg.insert("download_base_path".into(), target.into());
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(&file, serde_json::to_string_pretty(&cfg)?)?;
+    let ffmpeg = get(&cfg, "path_binary_ffmpeg");
+    if ffmpeg.is_empty() || !Path::new(&ffmpeg).is_file() {
+        if let Some(found) = find_on_path("ffmpeg") {
+            cfg.insert("path_binary_ffmpeg".into(), found.to_string_lossy().to_string().into());
+        }
+    }
+
+    if cfg != before || !file.exists() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&file, serde_json::to_string_pretty(&cfg)?)?;
+    }
     Ok(())
 }
 
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|c| c.is_file()))
+}
+
 fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
+    find_on_path(bin).is_some()
 }
 
 /// Some tidal-dl-ng forks ship `from config import …` in cli.py/gui.py, which only
@@ -326,5 +339,31 @@ fn log_lines(ctx: &JobCtx, line: &mut String, text: &str) {
                 line.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn fills_ffmpeg_but_keeps_user_choices() {
+        let home = std::env::temp_dir().join(format!("upbeat-tidalcfg-{}", std::process::id()));
+        let dir = home.join(".config").join("tidal_dl_ng");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"download_base_path": "/music/custom", "quality_audio": "LOSSLESS", "path_binary_ffmpeg": "", "extract_flac": true}"#,
+        )
+        .unwrap();
+        ensure_config(&home, Path::new("/music/inbox")).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(cfg["download_base_path"], "/music/custom");
+        assert_eq!(cfg["quality_audio"], "LOSSLESS");
+        assert_eq!(cfg["extract_flac"], true);
+        let expected = find_on_path("ffmpeg").map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        assert_eq!(cfg["path_binary_ffmpeg"], expected.as_str());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

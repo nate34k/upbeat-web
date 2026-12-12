@@ -62,9 +62,11 @@ The fork's `cli.py` imports `config` without its package prefix; both the image 
 runtime installer patch that line automatically.
 
 Then open **tidal-dl-ng**, click **Login** and follow the device-login link. The first time a
-command runs, upbeat-web points tidal-dl-ng's `download_base_path` at the inbox and sets
+command runs, upbeat-web points tidal-dl-ng's `download_base_path` at the inbox, sets
 `quality_audio` to `HI_RES_LOSSLESS` (the stock `HIGH` setting downloads AAC `.m4a`, which
-can't be uploaded). A download path you set yourself is never overwritten.
+can't be uploaded) and fills in `path_binary_ffmpeg`. tidal-dl-ng does not look for ffmpeg on
+`PATH`; without that setting it leaves lossless audio inside `.m4a` files instead of extracting
+the FLAC. Only unset or default values are changed; your own choices are kept.
 
 ### Inbox layout
 

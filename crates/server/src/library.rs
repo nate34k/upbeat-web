@@ -430,7 +430,7 @@ pub fn analyse_release(dir: &Path, rel: &str, template: &str) -> Result<ReleaseD
         push(
             Level::Error,
             format!(
-                "{} file(s) in an unsupported format ({}) — uploads need FLAC. For tidal-dl-ng, set quality_audio to HI_RES_LOSSLESS or LOSSLESS and download again",
+                "{} file(s) in an unsupported format ({}) — uploads need FLAC. From tidal-dl-ng this means either a lossy quality_audio setting (use HI_RES_LOSSLESS or LOSSLESS) or lossless audio left inside MP4 because path_binary_ffmpeg was unset (upbeat-web now sets it automatically); delete and download again",
                 unsupported.len(),
                 exts.join(", ")
             ),
